@@ -27,7 +27,8 @@ class Observation:
         """把页面状态格式化成发给大模型的紧凑文本"""
         lines = [f"URL: {self.url}", f"Title: {self.title}", "\n[当前视口可交互元素]"]
         for el in self.interactive_elements:
-            lines.append(f"[{el['id']}] <{el['tag']}> {el['text']}")
+            href_part = f" (url={el['href']})" if el.get("href") else ""
+            lines.append(f"[{el['id']}] <{el['tag']}> {el['text']}{href_part}")
         lines.append("\n[当前页面正文节选]")
         lines.append(self.page_text)
         return "\n".join(lines)
@@ -60,12 +61,12 @@ EXTRACT_ELEMENTS_JS = r"""
     );
     if (!inViewport) continue;
 
-    // 3. 提取可读名称（文本 / aria-label / placeholder / alt）
+    // 3. 提取可读名称（优先 title 防长文本截断，其次文本 / aria-label / placeholder / alt）
     const rawText = (
+      el.getAttribute('title') ||
       el.innerText ||
       el.getAttribute('aria-label') ||
       el.getAttribute('placeholder') ||
-      el.getAttribute('title') ||
       el.querySelector('img')?.getAttribute('alt') ||
       ''
     ).replace(/\s+/g, ' ').trim();
@@ -81,12 +82,41 @@ EXTRACT_ELEMENTS_JS = r"""
       tag: el.tagName.toLowerCase(),
       input_type: (el.getAttribute('type') || '').toLowerCase(),
       text: rawText.slice(0, 80),
-      href: el.getAttribute('href') || ''
+      href: el.tagName === 'A' ? el.href : '',
+      raw_href: el.getAttribute('href') || ''
     });
 
     if (results.length >= 60) break; // 控制单页元素上限，防 Token 爆炸
   }
   return results;
+}
+"""
+
+
+# 仅提取当前视口附近可见节点的正文，避免长页面向下滚动后一直重复读取顶部文本
+EXTRACT_VISIBLE_TEXT_JS = r"""
+() => {
+  if (!document.body) return '';
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  const chunks = [];
+  let node;
+  while ((node = walker.nextNode())) {
+    const text = node.textContent ? node.textContent.replace(/\s+/g, ' ').trim() : '';
+    if (!text) continue;
+    const parent = node.parentElement;
+    if (!parent) continue;
+    const tag = parent.tagName;
+    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') continue;
+    const style = window.getComputedStyle(parent);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
+    const rect = parent.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) continue;
+    if (rect.bottom >= -100 && rect.top <= window.innerHeight + 300) {
+      chunks.push(text);
+    }
+  }
+  const visible = chunks.join('\n').trim();
+  return visible || (document.body.innerText || '');
 }
 """
 
@@ -259,9 +289,7 @@ class BrowserEnv:
     def observe(self) -> Observation:
         elements = self.page.evaluate(EXTRACT_ELEMENTS_JS)
         self._last_elements = {el["id"]: el for el in elements}
-        raw_text = self.page.evaluate(
-            "() => document.body ? document.body.innerText : ''"
-        )
+        raw_text = self.page.evaluate(EXTRACT_VISIBLE_TEXT_JS)
         cleaned_text = "\n".join(
             line.strip() for line in raw_text.splitlines() if line.strip()
         )
@@ -283,11 +311,14 @@ class BrowserEnv:
 
     def _current_fingerprint(self) -> str:
         try:
-            text = self.page.evaluate(
-                "() => document.body ? document.body.innerText : ''"
+            text = self.page.evaluate(EXTRACT_VISIBLE_TEXT_JS)
+            scroll_bucket = int(
+                self.page.evaluate("() => Math.round(window.scrollY / 200)")
             )
             count = len(self._last_elements)
-            return compute_state_fingerprint(self.page.url, text, count)
+            return compute_state_fingerprint(
+                f"{self.page.url}#scroll={scroll_bucket}", text, count
+            )
         except PlaywrightError:
             return "navigating"
 
@@ -295,7 +326,7 @@ class BrowserEnv:
         """当 SPA 重绘清掉 data-agent-id 时，按语义属性尝试找回【唯一】目标"""
         tag = (el_meta.get("tag") or "").lower()
         text = (el_meta.get("text") or "").strip()
-        href = (el_meta.get("href") or "").strip()
+        href = (el_meta.get("raw_href") or el_meta.get("href") or "").strip()
 
         # 降级 1：如果是带明确 href 的链接，优先精确匹配 href
         if tag == "a" and href and not href.startswith("#"):
@@ -388,8 +419,28 @@ class BrowserEnv:
             else "该点击未引起页面变化，勿重复点击同一元素。",
         )
 
-    def scroll(self, direction: str = "down", pixels: int = 600) -> ActionResult:
+    def get_scroll_progress(self) -> str:
+        """获取当前滚动百分比，帮助模型感知长页面进度"""
+        try:
+            info = self.page.evaluate(
+                """() => ({
+                    y: Math.round(window.scrollY),
+                    vh: window.innerHeight,
+                    total: document.documentElement.scrollHeight
+                })"""
+            )
+            pct = min(
+                100,
+                int((info["y"] + info["vh"]) / max(info["total"], 1) * 100),
+            )
+            return f"已浏览至页面约 {pct}%（scrollY={info['y']}px / 总高={info['total']}px）"
+        except PlaywrightError:
+            return "页面滚动进度未知"
+
+    def scroll(self, direction: str = "down", pages: float = 1.0) -> ActionResult:
         self.policy.enforce_rate_limit()
+        pages = max(0.5, min(float(pages), 2.5))  # 限幅防滚太快漏内容
+        pixels = int(750 * pages)
         before_fp = self._current_fingerprint()
         delta = pixels if direction == "down" else -pixels
         self.page.mouse.wheel(0, delta)
@@ -399,7 +450,7 @@ class BrowserEnv:
             ok=True,
             action="scroll",
             state_changed=after_fp != before_fp,
-            message=f"已向 {direction} 滚动 {pixels}px",
+            message=f"已向 {direction} 滚动 {pixels}px（约 {pages:g} 屏）",
         )
 
     # M5 观测钩子：供 RunRecorder 调用
@@ -449,8 +500,8 @@ if __name__ == "__main__":
             None,
         )
         if not target:
-            print("\n当前视口未看到 'Science Fiction'，向下滚动 600px 重试...")
-            print(env.scroll("down", 600).to_feedback_text())
+            print("\n当前视口未看到 'Science Fiction'，向下滚动 1 屏重试...")
+            print(env.scroll("down", pages=1.0).to_feedback_text())
             obs = env.observe()
             target = next(
                 (e for e in obs.interactive_elements if "Science Fiction" in e["text"]),

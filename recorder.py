@@ -60,6 +60,8 @@ class RunRecorder:
         policy_blocked: bool,
         duration_ms: int,
         artifacts: dict[str, str],
+        llm_ms: int | None = None,
+        action_ms: int | None = None,
     ) -> None:
         record = {
             "step": step,
@@ -71,6 +73,8 @@ class RunRecorder:
             "state_changed": state_changed,
             "policy_blocked": policy_blocked,
             "duration_ms": duration_ms,
+            "llm_ms": llm_ms,
+            "action_ms": action_ms,
             "artifacts": artifacts,
         }
         self._records.append(record)
@@ -118,22 +122,31 @@ class RunRecorder:
                     f'<a href="{html.escape(art["raw_html"])}" target="_blank">查看原始DOM</a>'
                 )
 
-            badge = (
-                '<span style="color:#b91c1c;font-weight:bold;">[安全拦截]</span>'
-                if r["policy_blocked"]
-                else (
-                    '<span style="color:#15803d;">[页面已变化]</span>'
-                    if r["state_changed"]
-                    else '<span style="color:#b45309;">[页面无变化]</span>'
-                )
-            )
+            action_name = r["decision"].get("action")
+            if r["policy_blocked"]:
+                badge = '<span style="color:#b91c1c;font-weight:bold;">[安全拦截]</span>'
+            elif action_name == "finish":
+                badge = '<span style="color:#2563eb;font-weight:bold;">[任务完成]</span>'
+            elif r["state_changed"]:
+                badge = '<span style="color:#15803d;">[页面已变化]</span>'
+            else:
+                badge = '<span style="color:#b45309;">[页面无变化]</span>'
+
+            timing_parts = [f"{r['duration_ms']} ms"]
+            if r.get("llm_ms") is not None:
+                timing_parts.append(f"llm={r['llm_ms']} ms")
+            if r.get("action_ms") is not None:
+                timing_parts.append(f"action={r['action_ms']} ms")
+            timing_parts.append(f"fp={html.escape(r['fingerprint'])}")
+            timing_str = " | ".join(timing_parts)
+
             decision_str = html.escape(
                 json.dumps(r["decision"], ensure_ascii=False, indent=2)
             )
             cards.append(
                 f"""
                 <div style="border:1px solid #e5e7eb;border-radius:8px;padding:14px;margin:14px 0;background:#fff;">
-                  <h3>Step {r['step']} {badge} <small style="color:#666;">({r['duration_ms']} ms | fp={html.escape(r['fingerprint'])})</small></h3>
+                  <h3>Step {r['step']} {badge} <small style="color:#666;">({timing_str})</small></h3>
                   <p><strong>URL:</strong> {html.escape(r['url'])} &nbsp;|&nbsp; {' / '.join(links)}</p>
                   <div style="display:flex;gap:16px;flex-wrap:wrap;align-items:flex-start;">
                     <div>{img_tag}</div>

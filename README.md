@@ -62,15 +62,20 @@ python test_resilience.py
 
 - 验收标准：本地构造原生 `alert` 弹窗、全屏遮罩 `add_locator_handler`、SPA 重绘丢失 `data-agent-id`、假按钮死循环 4 类场景，输出 **`全部 4 个 M4 混沌测试通过！`**。
 
-### Step 4（M5，使用 DeepSeek 大模型）：运行完整摘要 Agent
+### Step 4（M5，使用 DeepSeek 多模态模型）：运行完整摘要 Agent
 
-脚本已自动读取系统环境变量中的 `DEEPSEEK_API_KEY`（默认连接 `https://api.deepseek.com`，模型 `deepseek-chat`），无需手动再配密钥即可直接运行：
+脚本已自动读取系统环境变量中的 `DEEPSEEK_API_KEY`（默认连接 `https://api.deepseek.com`，使用支持看图的 `deepseek-flash` 模型，并默认开启多模态截图传输）：
 
 ```powershell
 python agent.py
 ```
 
+- 默认同时把当前视口截图 `step_XX.png` 与脱水元素清单一起发给 `deepseek-flash`；如需关闭看图仅用纯文本，可加 `--no-vision`。
 - 默认会弹出可见浏览器窗口方便观察每步点击；如需静默运行可加 `--headless`。
+- 支持通过 `--url` 和 `--goal` 指定任意公开网页，例如实战采集 `Agent-Learning-Hub`：
+  ```powershell
+  python agent.py --url "https://github.com/datawhalechina/Agent-Learning-Hub" --goal "浏览仓库主页并向下滚动查看学习路线，总结核心定位、主要阶段和 Stage 6 内容。"
+  ```
 - 如果想先看最简版闭环，也可以直接运行 `python m2_loop.py`。
 - 如需临时切换模型或改用 OpenAI，可设置 `$env:DEEPSEEK_MODEL` 或 `$env:OPENAI_API_KEY`。
 
